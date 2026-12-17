@@ -1073,7 +1073,7 @@ const ROLE_INFO = {
   'Management': 'Pantau alur pekerjaan, dokumen, aktivitas, serta laporan bulanan tagihan & pendapatan (mode lihat).'
 };
 const LOG_META = {
-  RECORD_PAYMENT: ['wallet', 'green'], BACKUP_YEAR: ['download', 'blue'], ARCHIVE_YEAR: ['inbox', 'slate'], RESTORE_YEAR: ['upload', 'indigo'],
+  RECORD_PAYMENT: ['wallet', 'green'], ADVANCE_INVOICE: ['upload', 'cyan'], BACKUP_YEAR: ['download', 'blue'], ARCHIVE_YEAR: ['inbox', 'slate'], RESTORE_YEAR: ['upload', 'indigo'],
   CREATE_ORDER: ['plus', 'blue'], VERIFY_QUOT_PO: ['check', 'green'], ASSIGN_SCHEDULE: ['calendar', 'indigo'],
   UPLOAD_TECH_DOCS: ['upload', 'violet'], APPROVE_TECH_DOC: ['circlecheck', 'green'], REJECT_TECH_DOC: ['undo', 'orange'],
   UPLOAD_ACCOUNTING_DOCS: ['wallet', 'cyan'], UPLOAD_SHIPPING_DOCS: ['truck', 'teal'],
@@ -1085,7 +1085,7 @@ const LOG_TITLE = {
   APPROVE_TECH_DOC: 'Dokumen diterima', REJECT_TECH_DOC: 'Revisi diminta', UPLOAD_ACCOUNTING_DOCS: 'Dokumen accounting diunggah',
   UPLOAD_SHIPPING_DOCS: 'Bukti pengiriman diunggah', PURCHASING_CLOSE: 'Pembayaran complete', PURCHASING_WAIT_PAYMENT: 'Menunggu pembayaran', PURCHASING_HOLD_REVISION: 'Komplain dibuka', UPLOAD_BAST: 'BAST ditandatangani', DISPATCH_DOCS: 'Dokumen dikirim', CONFIRM_DELIVERY: 'Dokumen diterima customer', INVOICE_RECEIVED: 'Tagihan diterima customer', COMPLAINT_OPEN: 'Komplain dibuka', COMPLAINT_RESOLVED: 'Komplain selesai', ALLOW_SCHEDULE: 'Izin jadwal tanpa pembayaran',
   ADMIN_EDIT_ORDER: 'Diubah Super Admin', ADMIN_DELETE_ORDER: 'Job dihapus',
-  RECORD_PAYMENT: 'Pembayaran dicatat', BACKUP_YEAR: 'Backup tahunan', ARCHIVE_YEAR: 'Arsip tahunan', RESTORE_YEAR: 'Restore data'
+  RECORD_PAYMENT: 'Pembayaran dicatat', ADVANCE_INVOICE: 'Invoice di muka terbit', BACKUP_YEAR: 'Backup tahunan', ARCHIVE_YEAR: 'Arsip tahunan', RESTORE_YEAR: 'Restore data'
 };
 
 /* ============ State ============ */
@@ -1425,9 +1425,11 @@ function schedGated(o) { return !!o.Pay && ['DP', 'FULL'].includes(termOf(o)) &&
 function cmpOpenReady(o) {
   return (appData.complaints || []).some(c => c.OrderID === o.OrderID && c.Status === 'OPEN' && splitU(c.Units).every(u => { const s = schedsOf(o.OrderID).find(x => x.ScheduleID === u); return s && s.DocStatus === 'APPROVED_BY_DOC'; }));
 }
-function prepaidFull(o) { return termOf(o) === 'FULL' && !!o.Pay && num(o.Pay.Total) > 0 && num(o.Pay.Paid) >= num(o.Pay.Total) - 0.005 && !['CLOSED', 'PO_QUOT_MISMATCH'].includes(o.Status); }
+function prepaidFull(o) { return termOf(o) === 'FULL' && !!o.Pay && num(o.Pay.Total) > 0 && !['CLOSED', 'PO_QUOT_MISMATCH'].includes(o.Status); }
+/** TOP DP: Accounting masih harus menerbitkan invoice DP (mendahului konfirmasi pembayaran Finance). */
+function awaitingAccDp(o) { return termOf(o) === 'DP' && !!o.Pay && !o.Pay.AdvInvoiced && num(o.Pay.Paid) <= 0 && !['CLOSED', 'PO_QUOT_MISMATCH'].includes(o.Status); }
 /** Finance masih harus mencatat DP / pembayaran di muka. */
-function awaitingAdvance(o) { return !!o.Pay && !['CLOSED', 'PO_QUOT_MISMATCH'].includes(o.Status) && (o.Pay.State === 'MENUNGGU_DP' || (termOf(o) === 'FULL' && o.Pay.State === 'BELUM_BAYAR')); }
+function awaitingAdvance(o) { return !!o.Pay && !['CLOSED', 'PO_QUOT_MISMATCH'].includes(o.Status) && (o.Pay.State === 'MENUNGGU_DP' || (termOf(o) === 'FULL' && o.Pay.State === 'BELUM_BAYAR')) && (o.Pay.AdvInvoiced || num(o.Pay.Paid) > 0); }
 function billingCan(o) {
   const pre = prepaidFull(o), inPhase = BILL_PHASE.includes(o.Status);
   if (!inPhase && !pre) return { inv: false, del: false, pur: false, bs: null };
@@ -1449,7 +1451,7 @@ function needsMyAction(o) {
     case 'Leader': return st !== 'CLOSED' && st !== 'PO_QUOT_MISMATCH' && !schedGated(o) && sc.some(s => s.DocStatus === 'UNSCHEDULED');
     case 'Teknisi': return sc.some(s => ['SCHEDULED', 'REVISION_REQUIRED'].includes(s.DocStatus) && String(s.Technicians).split(',').map(x => x.trim()).includes(currentUser.fullName));
     case 'Admin-Dokumen': return sc.some(s => s.DocStatus === 'SUBMITTED_TO_ADMIN_DOC');
-    case 'Accounting': return billingCan(o).inv;
+    case 'Accounting': return billingCan(o).inv || awaitingAccDp(o);
     case 'Admin-Pengiriman': { const c = billingCan(o); return c.del || c.conf || cmpOpenReady(o); }
     case 'Finance': return billingCan(o).pur || awaitingAdvance(o);
     default: return false;
@@ -1620,7 +1622,8 @@ const todayStr = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ });
 function payCard(o) {
   const p = o.Pay; if (!p) return '';
   const ps = PAY_STATE[p.State] || ['', 'slate'], term = termOf(o), led = ledgerOf(o);
-  const canRec = roleIs('Finance') && (term === 'DP' || term === 'FULL') && o.Status !== 'CLOSED' && p.Remaining > 0;
+  const advInv = p.AdvInvoiced || num(p.Paid) > 0;
+  const canRec = roleIs('Finance') && (term === 'DP' || term === 'FULL') && o.Status !== 'CLOSED' && p.Remaining > 0 && advInv;
   const dpNeed = term === 'DP' ? Math.max(0, p.DpAmount - p.DpPaid) : 0;
   const pct = p.Total ? Math.min(100, Math.round(p.Paid / p.Total * 100)) : 0;
   return `<div class="card sec"><h3>${ic('wallet')}Termin &amp; Status Pembayaran <span class="badge tone-${ps[1]}" style="margin-left:auto"><i></i>${esc(ps[0])}</span></h3>
@@ -1635,6 +1638,13 @@ function payCard(o) {
       </div>
       <div class="ubar"><i style="width:${pct}%"></i></div>
       <div class="ledger">${led.length ? led.map(l => `<div class="lrow"><b>${l.kind === 'DP' ? (term === 'DP' ? 'DP' : 'Pembayaran di muka') : 'Pelunasan / pembayaran invoice'} · ${fmtRp(l.amount)}</b><span>${esc(fmtDate(l.date))}</span><small>${l.proof ? docLink(l.proof, 'Bukti bayar') + ' · ' : ''}dicatat ${esc(l.by || '-')}${l.note ? ' · ' + esc(l.note) : ''}</small></div>`).join('') : '<p class="hint">Belum ada pembayaran tercatat.</p>'}</div>
+      ${(term === 'DP' || term === 'FULL') && o.Status !== 'CLOSED' ? `<div class="noteRev tone-${advInv ? 'green' : 'amber'}">${ic(advInv ? 'circlecheck' : 'clock', 'sm')} ${advInv ? (p.AdvanceOk ? 'Invoice terbit &amp; pembayaran dikonfirmasi — Leader dapat menjadwalkan.' : 'Invoice di muka sudah diterbitkan Accounting — menunggu konfirmasi pembayaran Finance.') : 'Menunggu Accounting menerbitkan invoice ' + (term === 'DP' ? 'DP' : 'pembayaran di muka') + ' (Finance baru dapat mengonfirmasi pembayaran setelah itu).'}</div>` : ''}
+      ${term === 'DP' && o.AdvInvoiceNo ? `<div class="docrow">${docLink(o.AdvInvoiceUrl, 'Invoice DP ' + o.AdvInvoiceNo)}${docLink(o.AdvTaxUrl, 'Faktur Pajak DP')}${docLink(o.AdvReceiptUrl, 'Tanda Terima DP')}</div>` : ''}
+      ${roleIs('Accounting') && awaitingAccDp(o) ? `<div class="panelbox"><div class="ttl">${ic('upload', 'sm')}Terbitkan invoice DP (${fmtRp(p.DpAmount)})</div>
+        <div class="field"><label for="advNo">Nomor Invoice DP</label><input class="input sm" id="advNo" autocomplete="off" /></div>
+        <div class="g3">${fileField('advInv', 'Invoice DP (PDF)')}${fileField('advTax', 'Faktur Pajak (PDF)')}${fileField('advRec', 'Tanda Terima (PDF)')}</div>
+        <div><button class="btn btn-primary btn-sm" data-act="issueAdv" data-id="${esc(o.OrderID)}">${ic('upload', 'sm')}Simpan invoice DP</button></div></div>` : ''}
+      ${roleIs('Finance') && (term === 'DP' || term === 'FULL') && !advInv && o.Status !== 'CLOSED' ? `<p class="hint">Form konfirmasi pembayaran muncul setelah Accounting menerbitkan invoice.</p>` : ''}
       ${o.SchedOverride === 'TRUE' ? `<div class="noteRev tone-amber">${ic('calendar', 'sm')} Penjadwalan diizinkan ${esc(o.SchedOverrideBy || '')} sebelum pembayaran di muka lunas: <span class="pre">${esc(o.SchedOverrideReason || '')}</span></div>` : ''}
       ${roleIs('Finance') && (term === 'DP' || term === 'FULL') && !p.AdvanceOk && o.SchedOverride !== 'TRUE' && o.Status !== 'CLOSED' && o.Status !== 'PO_QUOT_MISMATCH' ? `<div class="panelbox"><div class="ttl">${ic('calendar', 'sm')}Izinkan penjadwalan tanpa pembayaran</div>
         <p class="hint">Leader menunggu ${term === 'DP' ? 'DP' : 'pembayaran di muka'} (kurang ${fmtRp(p.AdvanceNeed)}) sebelum menjadwalkan. Beri izin bila ada kesepakatan khusus dengan customer.</p>
@@ -1741,7 +1751,7 @@ function tabNeedsAction(o, k) {
   }
   if (k === 'billing') {
     const c = billingCan(o);
-    return (roleIs('Accounting') && c.inv) || (roleIs('Admin-Pengiriman') && (c.del || c.conf || cmpOpenReady(o))) || (roleIs('Finance') && (c.pur || awaitingAdvance(o)));
+    return (roleIs('Accounting') && (c.inv || awaitingAccDp(o))) || (roleIs('Admin-Pengiriman') && (c.del || c.conf || cmpOpenReady(o))) || (roleIs('Finance') && (c.pur || awaitingAdvance(o)));
   }
   return false;
 }
@@ -1808,7 +1818,7 @@ function tabUnits(o) {
   let html = '';
   if (mismatch) html += `<div class="callout tone-amber"><span>${ic('alert')}</span><div class="body"><b>Penjadwalan tertahan</b><p>Menunggu Sales mengonfirmasi selisih Qty Quotation & PO.</p></div></div>`;
   if (o.Status === 'CLOSED') html += `<div class="callout tone-green"><span>${ic('circlecheck')}</span><div class="body"><b>Order sudah closed</b><p>Unit & dokumen di bawah hanya untuk dilihat.</p></div></div>`;
-  if (gated && sc.some(x => x.DocStatus === 'UNSCHEDULED')) html += `<div class="callout tone-amber"><span>${ic('wallet')}</span><div class="body"><b>Penjadwalan ditahan — menunggu ${termOf(o) === 'DP' ? 'DP' : 'pembayaran di muka'}</b><p>Status pembayaran: <b>${esc((PAY_STATE[o.Pay.State] || [''])[0])}</b> · kurang ${fmtRp(o.Pay.AdvanceNeed)}. Konfirmasi ke Finance; jadwal dapat dibuat setelah Finance mencatat pembayaran atau memberi izin.</p></div></div>`;
+  if (gated && sc.some(x => x.DocStatus === 'UNSCHEDULED')) html += `<div class="callout tone-amber"><span>${ic('wallet')}</span><div class="body"><b>Penjadwalan ditahan — menunggu ${termOf(o) === 'DP' ? 'DP' : 'pembayaran di muka'}</b><p>Tahap: ${o.Pay.AdvInvoiced ? '<b>1. Accounting — invoice terbit ✓</b> → <b>2. Finance — menunggu konfirmasi pembayaran</b>' : '<b>1. Accounting — menunggu invoice terbit</b> → 2. Finance konfirmasi pembayaran'} → 3. Leader menjadwalkan. Status pembayaran: <b>${esc((PAY_STATE[o.Pay.State] || [''])[0])}</b> · kurang ${fmtRp(o.Pay.AdvanceNeed)}. Jadwal dapat dibuat setelah Finance mencatat pembayaran atau memberi izin.</p></div></div>`;
   const nQR = sc.filter(x => isSched(x) && x.AssignmentNo).length;
   if (canSched && nQR > 0) html += `<div class="row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn btn-gold btn-sm" data-act="printAssignAll" data-order="${esc(o.OrderID)}">${ic('printer', 'sm')}Cetak semua surat tugas (${nQR} QR)</button><span class="hint">Satu halaman &amp; satu QR berbeda untuk setiap instrumen.</span></div>`;
   const fs = focusSid && sc.find(x => x.ScheduleID === focusSid);
@@ -2021,7 +2031,8 @@ function tabBilling(o) {
       const list = needAll ? bs.sc : bs.sc.filter(s => bs.billable[s.ScheduleID] && !bs.invoiced[s.ScheduleID]);
       h += `<div class="card sec tone-cyan"><h3>${ic('wallet')}Accounting — ${needAll ? 'Invoice keseluruhan' : 'Invoice parsial'}</h3>
         <div style="display:grid;gap:12px">
-        ${prepaidFull(o) ? `<div class="callout tone-green"><span>${ic('circlecheck')}</span><div class="body"><b>Sudah dibayar lunas di muka (${fmtRp(o.Pay.Paid)})</b><p>Invoice, Faktur Pajak &amp; Tanda Terima hanya dokumen penagihan: tidak menambah pendapatan dan tidak perlu verifikasi pembayaran lagi. Boleh diterbitkan di awal${can.early ? ' (sekarang)' : ''} atau bersamaan dengan pengiriman dokumen.</p></div></div>` : ''}
+        ${prepaidFull(o) && num(o.Pay.Paid) < num(o.Pay.Total) - 0.005 ? `<div class="callout tone-amber"><span>${ic('wallet')}</span><div class="body"><b>Bayar keseluruhan di muka — terbitkan invoice lebih dulu</b><p>Setelah invoice, Faktur Pajak &amp; Tanda Terima disimpan, Finance mengonfirmasi pembayaran, lalu Leader dapat menjadwalkan. Invoice ini otomatis lunas saat Finance mencatat pembayaran (tidak menambah pendapatan dua kali).</p></div></div>` : ''}
+        ${prepaidFull(o) && num(o.Pay.Paid) >= num(o.Pay.Total) - 0.005 ? `<div class="callout tone-green"><span>${ic('circlecheck')}</span><div class="body"><b>Sudah dibayar lunas di muka (${fmtRp(o.Pay.Paid)})</b><p>Invoice, Faktur Pajak &amp; Tanda Terima hanya dokumen penagihan: tidak menambah pendapatan dan tidak perlu verifikasi pembayaran lagi. Boleh diterbitkan di awal${can.early ? ' (sekarang)' : ''} atau bersamaan dengan pengiriman dokumen.</p></div></div>` : ''}
         <div class="field"><label>${needAll ? 'Mencakup seluruh unit' + (!list.length ? ' (unit akan dijadwalkan kemudian)' : '') : 'Pilih unit yang diinvoice (BAST sah, belum diinvoice)'}</label>${unitPicker(o, 'accUnits', list, needAll)}</div>
         <div class="field"><label for="accInvNo">Nomor Invoice</label><input class="input" id="accInvNo" autocomplete="off" /></div>
         <div class="field"><label>Rincian nilai invoice — Sub total, Diskon, PPN</label>${pricingBox('acc', false, 0)}
@@ -2366,8 +2377,8 @@ function renumberInst() { [...$('instrumentRows').children].forEach((r, i) => { 
 
 const TOP_DESC = {
   END: 'Customer membayar di akhir, setelah seluruh dokumen dikirim dan diterima tanpa revisi.',
-  DP: 'Finance mencatat DP saat diterima; sisa pelunasan dicatat saat verifikasi penagihan. Nilai DP dihitung dari total (setelah diskon & PPN).',
-  FULL: 'Customer membayar lunas di muka; Finance mencatat bukti bayar. Accounting hanya menerbitkan invoice, faktur pajak & tanda terima (di awal atau bersama dokumen) — tidak menambah pendapatan dan tanpa verifikasi pembayaran lagi.',
+  DP: 'Setelah order disimpan: Accounting menerbitkan invoice DP → Finance mengonfirmasi DP diterima → Leader menjadwalkan. Finance mencatat DP saat diterima; sisa pelunasan dicatat saat verifikasi penagihan. Nilai DP dihitung dari total (setelah diskon & PPN).',
+  FULL: 'Setelah order disimpan: Accounting menerbitkan invoice, faktur pajak & tanda terima → Finance mengonfirmasi pembayaran lunas → Leader menjadwalkan. Invoice otomatis lunas, tidak menambah pendapatan dua kali.',
   PARTIAL: 'Dokumen, invoice dan pembayaran dilakukan per batch instrumen; Finance memantau sisa pembayaran tiap batch.'
 };
 const topVal = () => (document.querySelector('input[name=coTop]:checked') || {}).value || 'END';
@@ -2883,6 +2894,14 @@ const ACT = {
       const r = $('allowReason').value.trim(); if (!r) throw new Error('Isi alasan izin penjadwalan.');
       await apiCall({ action: 'allowSchedule', orderId: el.dataset.id, reason: r });
       await afterAction('Penjadwalan diizinkan.');
+    });
+  },
+  issueAdv(el) {
+    run(el, async () => {
+      const no = $('advNo').value.trim(), a = $('advInv').files[0], t = $('advTax').files[0], r = $('advRec').files[0];
+      if (!no || !a || !t || !r) throw new Error('Lengkapi nomor invoice DP serta PDF Invoice, Faktur Pajak dan Tanda Terima.');
+      await apiCall({ action: 'issueAdvanceInvoice', orderId: el.dataset.id, invoiceNo: no, invoiceBase64: await readPdf(a), taxBase64: await readPdf(t), receiptBase64: await readPdf(r) });
+      await afterAction('Invoice DP diterbitkan. Menunggu konfirmasi pembayaran Finance.');
     });
   },
   recordPay(el) {
